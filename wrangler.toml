@@ -2,7 +2,8 @@ name = "billnotify-nea-proxy"
 main = "worker/nea-proxy.ts"
 compatibility_date = "2026-12-19"
 
-# No route here on purpose: add
-#   billnotify.basnetsameer.com.np/nea-proxy/*
-# in the Cloudflare dashboard after deploying (free plan does not support
-# routes declared in wrangler.toml without a zone id).
+# Requests to this path run the Worker before reaching the Vercel origin.
+# Requires billnotify.basnetsameer.com.np to be proxied (orange-clouded) in CF.
+[[routes]]
+pattern = "billnotify.basnetsameer.com.np/nea-proxy/*"
+zone_name = "basnetsameer.com.np"
