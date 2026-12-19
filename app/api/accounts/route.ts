@@ -88,7 +88,7 @@ export async function POST(req: NextRequest) {
   let verificationWarning: string | undefined
   if (!utilityType || utilityType === 'ELECTRICITY') {
     const result = await checkNEABill({ neaLocationCode, scNo, consumerId })
-    console.log(result,'result')
+    console.log(result,'result of account creation')
 
     if (!result.success) {
       const isReachabilityError =

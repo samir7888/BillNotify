@@ -5,6 +5,9 @@ import { checkNEABill } from "@/lib/providers/nea";
 import { sendBillReadyEmail } from "@/lib/email";
 import { shouldNotify } from "@/lib/utils";
 
+// NEA can be slow from a cold start; allow enough time for two attempts.
+export const maxDuration = 60;
+
 export async function POST(
   req: NextRequest,
   { params }: { params: Promise<{ id: string }> },
@@ -16,17 +19,36 @@ export async function POST(
 
   const { id } = await params;
 
-  // Get the account and verify ownership
-  const profile = await prisma.userProfile.findUnique({
-    where: { clerkId: userId },
-  });
+  // Get the account and verify ownership. These reads used to sit outside the
+  // try block, so a DB failure produced an unlogged generic 500 in prod.
+  let profile;
+  try {
+    profile = await prisma.userProfile.findUnique({
+      where: { clerkId: userId },
+    });
+  } catch (err) {
+    console.error("[CheckAccount] Profile lookup failed:", err);
+    return NextResponse.json(
+      { success: false, error: "Database error" },
+      { status: 500 },
+    );
+  }
   if (!profile) {
     return NextResponse.json({ error: "Profile not found" }, { status: 404 });
   }
 
-  const account = await prisma.utilityAccount.findFirst({
-    where: { id, userId: profile.id },
-  });
+  let account;
+  try {
+    account = await prisma.utilityAccount.findFirst({
+      where: { id, userId: profile.id },
+    });
+  } catch (err) {
+    console.error("[CheckAccount] Account lookup failed:", err);
+    return NextResponse.json(
+      { success: false, error: "Database error" },
+      { status: 500 },
+    );
+  }
 
   if (!account) {
     return NextResponse.json({ error: "Account not found" }, { status: 404 });
@@ -124,13 +146,21 @@ export async function POST(
       }
     }
 
-    return NextResponse.json({
-      success: true,
-      result,
-      account: updated,
-      notified,
-    });
+    // A failed NEA check is still a failed request. Return a non-2xx status
+    // with the reason so the client shows an error instead of "check complete".
+    const failed = !result.success;
+    return NextResponse.json(
+      {
+        success: !failed,
+        error: failed ? result.error : undefined,
+        result,
+        account: updated,
+        notified,
+      },
+      { status: failed ? 502 : 200 },
+    );
   } catch (err) {
+    console.error("[CheckAccount] Failed:", err);
     const message = err instanceof Error ? err.message : "Unknown error";
     return NextResponse.json(
       { success: false, error: message },

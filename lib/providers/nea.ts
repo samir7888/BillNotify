@@ -1,4 +1,5 @@
 ﻿import * as cheerio from 'cheerio'
+import { Agent, type Dispatcher } from 'undici'
 
 export interface NEACheckParams {
   neaLocationCode: string
@@ -21,8 +22,30 @@ export interface NEABillResult {
 
 const NEA_BASE_URL = 'https://www.neabilling.com/viewonline/'
 const NEA_RESULT_URL = 'https://www.neabilling.com/viewonline/viewonlineresult/'
-const REQUEST_TIMEOUT_MS = 20000
+const REQUEST_TIMEOUT_MS = 25000
+const COOKIE_TIMEOUT_MS = 6000
 const MAX_ATTEMPTS = 2
+
+// Node's built-in fetch uses undici, whose TCP connect timeout is hard-coded to
+// 10s and cannot be changed with AbortSignal. NEA is slow to reach from
+// Vercel's default US region, so use our own dispatcher with a longer connect
+// timeout. IPv4 is forced because neabilling.com publishes no AAAA record.
+const neaDispatcher: Dispatcher = new Agent({
+  connect: { timeout: 20000, family: 4 },
+  headersTimeout: REQUEST_TIMEOUT_MS,
+  bodyTimeout: REQUEST_TIMEOUT_MS,
+})
+
+type FetchInit = RequestInit & { dispatcher?: Dispatcher }
+
+function neaFetch(url: string, timeoutMs: number, init: RequestInit = {}) {
+  const options: FetchInit = {
+    ...init,
+    dispatcher: neaDispatcher,
+    signal: AbortSignal.timeout(timeoutMs),
+  }
+  return fetch(url, options as RequestInit)
+}
 
 const BROWSER_HEADERS: Record<string, string> = {
   'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -63,11 +86,10 @@ function extractCookies(response: Response): string {
 }
 
 async function fetchSessionCookie(): Promise<string> {
-  const response = await fetch(NEA_BASE_URL, {
+  const response = await neaFetch(NEA_BASE_URL, COOKIE_TIMEOUT_MS, {
     method: 'GET',
     headers: BROWSER_HEADERS,
     redirect: 'follow',
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
   // Consume the body so the connection can be reused.
   await response.arrayBuffer().catch(() => undefined)
@@ -113,12 +135,11 @@ async function postBillRequest(
   }
   if (cookie) headers['Cookie'] = cookie
 
-  const response = await fetch(NEA_RESULT_URL, {
+  const response = await neaFetch(NEA_RESULT_URL, REQUEST_TIMEOUT_MS, {
     method: 'POST',
     headers,
     body: formData.toString(),
     redirect: 'follow',
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
 
   if (!response.ok) {
@@ -146,17 +167,19 @@ function describeError(err: unknown): string {
 export async function checkNEABill(params: NEACheckParams): Promise<NEABillResult> {
   let lastError = 'Unknown error'
 
+  // Establish a session cookie once (NEA's classic ASP backend expects it).
+  // Keep this outside the retry loop so a slow warm-up cannot consume the
+  // whole function budget on every attempt.
+  let cookie = ''
+  try {
+    cookie = await fetchSessionCookie()
+  } catch {
+    // If the session warm-up fails, still try the POST directly.
+    cookie = ''
+  }
+
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      // Establish a session cookie first (NEA's classic ASP backend expects it).
-      let cookie = ''
-      try {
-        cookie = await fetchSessionCookie()
-      } catch {
-        // If the session warm-up fails, still try the POST directly.
-        cookie = ''
-      }
-
       const result = await postBillRequest(params, cookie)
 
       // Retry on transient server-side failures.
@@ -168,6 +191,7 @@ export async function checkNEABill(params: NEACheckParams): Promise<NEABillResul
       return result
     } catch (err) {
       lastError = describeError(err)
+      console.warn(`[NEA] Attempt ${attempt} failed:`, lastError)
       if (attempt < MAX_ATTEMPTS && isRetryableMessage(lastError)) {
         // Small backoff before retrying.
         await new Promise((r) => setTimeout(r, 750 * attempt))
