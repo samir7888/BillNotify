@@ -46,8 +46,34 @@ export function AccountsTable({ accounts, onRefresh }: AccountsTableProps) {
   async function handleCheckNow(id: string) {
     setCheckingId(id);
     try {
-      const res = await fetch(`/api/check-account/${id}`, { method: "POST" });
-      const data = await res.json();
+      let res = await fetch(`/api/check-account/${id}`, { method: "POST" });
+      let data = await res.json();
+
+      // Vercel cannot reach NEA. Fetch the page through the Cloudflare Worker
+      // (which runs near the visitor in Nepal) and send the HTML back to be
+      // parsed and stored by the server.
+      if (data.mode === "client-fetch") {
+        const proxyUrl =
+          process.env.NEXT_PUBLIC_NEA_PROXY_URL ||
+          `${window.location.origin}/nea-proxy`;
+        const proxyRes = await fetch(`${proxyUrl}/check`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(data.params),
+        });
+        if (!proxyRes.ok) {
+          const proxyError = await proxyRes.json().catch(() => null);
+          throw new Error(proxyError?.error ?? "NEA proxy unavailable");
+        }
+        const html = await proxyRes.text();
+
+        res = await fetch(`/api/check-account/${id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ html }),
+        });
+        data = await res.json();
+      }
 
       if (!res.ok || !data.success) {
         toast.error(data.error ?? "Check failed. Please try again.");
@@ -62,8 +88,10 @@ export function AccountsTable({ accounts, onRefresh }: AccountsTableProps) {
       }
 
       onRefresh();
-    } catch {
-      toast.error("Network error. Please try again.");
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Network error. Please try again.",
+      );
     } finally {
       setCheckingId(null);
     }

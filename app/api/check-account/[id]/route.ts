@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/prisma";
-import { checkNEABill } from "@/lib/providers/nea";
+import { checkNEABill, parseNEAHtml } from "@/lib/providers/nea";
 import { sendBillReadyEmail } from "@/lib/email";
 import { shouldNotify } from "@/lib/utils";
 
@@ -18,6 +18,19 @@ export async function POST(
   }
 
   const { id } = await params;
+
+  // When Vercel cannot reach NEA, the browser fetches the page through the
+  // Cloudflare Worker and posts the HTML back here for parsing/saving.
+  let clientHtml: string | undefined;
+  const rawBody = await req.text().catch(() => "");
+  if (rawBody) {
+    try {
+      const body = JSON.parse(rawBody);
+      if (typeof body?.html === "string") clientHtml = body.html;
+    } catch {
+      // Ignore malformed bodies; a plain "Check now" POST sends none.
+    }
+  }
 
   // Get the account and verify ownership. These reads used to sit outside the
   // try block, so a DB failure produced an unlogged generic 500 in prod.
@@ -62,11 +75,40 @@ export async function POST(
   }
 
   try {
-    const result = await checkNEABill({
-      neaLocationCode: account.neaLocationCode,
-      scNo: account.scNo,
-      consumerId: account.consumerId,
-    });
+    let result;
+    if (clientHtml !== undefined) {
+      if (clientHtml.length > 2_000_000 || !/<table/i.test(clientHtml)) {
+        return NextResponse.json(
+          { success: false, error: "Invalid NEA response" },
+          { status: 400 },
+        );
+      }
+      result = parseNEAHtml(clientHtml);
+    } else {
+      result = await checkNEABill({
+        neaLocationCode: account.neaLocationCode,
+        scNo: account.scNo,
+        consumerId: account.consumerId,
+      });
+
+      // NEA is unreachable from Vercel's egress. Hand the fetch to the
+      // browser via the Cloudflare Worker before persisting an error status.
+      if (
+        !result.success &&
+        /fetch failed|ETIMEDOUT|timed? ?out|ECONNRESET/i.test(result.error ?? "")
+      ) {
+        return NextResponse.json({
+          success: false,
+          mode: "client-fetch",
+          error: result.error,
+          params: {
+            neaLocationCode: account.neaLocationCode,
+            scNo: account.scNo,
+            consumerId: account.consumerId,
+          },
+        });
+      }
+    }
 
     const updateData: Record<string, unknown> = {
       lastCheckedAt: new Date(),

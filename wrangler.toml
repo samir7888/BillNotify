@@ -1,0 +1,8 @@
+name = "billnotify-nea-proxy"
+main = "worker/nea-proxy.ts"
+compatibility_date = "2026-12-19"
+
+# No route here on purpose: add
+#   billnotify.basnetsameer.com.np/nea-proxy/*
+# in the Cloudflare dashboard after deploying (free plan does not support
+# routes declared in wrangler.toml without a zone id).
