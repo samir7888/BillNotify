@@ -146,19 +146,18 @@ export async function POST(
       }
     }
 
-    // A failed NEA check is still a failed request. Return a non-2xx status
-    // with the reason so the client shows an error instead of "check complete".
-    const failed = !result.success;
-    return NextResponse.json(
-      {
-        success: !failed,
-        error: failed ? result.error : undefined,
-        result,
-        account: updated,
-        notified,
-      },
-      { status: failed ? 502 : 200 },
-    );
+    // Keep a provider failure as a 200 with success:false so Cloudflare never
+    // turns it into its own 502 page. The client already checks data.success.
+    if (!result.success) {
+      console.error("[CheckAccount] NEA check failed:", result.error);
+    }
+    return NextResponse.json({
+      success: result.success,
+      error: result.success ? undefined : result.error,
+      result,
+      account: updated,
+      notified,
+    });
   } catch (err) {
     console.error("[CheckAccount] Failed:", err);
     const message = err instanceof Error ? err.message : "Unknown error";

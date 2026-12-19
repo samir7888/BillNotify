@@ -22,9 +22,11 @@ export interface NEABillResult {
 
 const NEA_BASE_URL = 'https://www.neabilling.com/viewonline/'
 const NEA_RESULT_URL = 'https://www.neabilling.com/viewonline/viewonlineresult/'
-const REQUEST_TIMEOUT_MS = 25000
-const COOKIE_TIMEOUT_MS = 6000
-const MAX_ATTEMPTS = 2
+const REQUEST_TIMEOUT_MS = 22000
+const COOKIE_TIMEOUT_MS = 5000
+// One NEA attempt only: a second connect-timeout retry doubled the worst-case
+// runtime to ~57s and got the Vercel function killed (surfacing as a CF 502).
+const MAX_ATTEMPTS = 1
 
 // Node's built-in fetch uses undici, whose TCP connect timeout is hard-coded to
 // 10s and cannot be changed with AbortSignal. NEA is slow to reach from
