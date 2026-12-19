@@ -85,21 +85,32 @@ export async function POST(req: NextRequest) {
 
   // Live validation via NEA for electricity accounts
   let customerName: string | undefined
+  let verificationWarning: string | undefined
   if (!utilityType || utilityType === 'ELECTRICITY') {
     const result = await checkNEABill({ neaLocationCode, scNo, consumerId })
     console.log(result,'result')
 
     if (!result.success) {
-      return NextResponse.json(
-        {
-          error: result.error ?? 'Could not verify this account with NEA. Please check the details.',
-          neaError: true,
-        },
-        { status: 422 }
-      )
-    }
+      const isReachabilityError =
+        typeof result.error === 'string' &&
+        result.error.startsWith('Failed to reach NEA server')
 
-    customerName = result.customerName
+      if (isReachabilityError) {
+        // NEA is temporarily unreachable (common in production). Save the account
+        // so the user isn't blocked; status will be verified on the next check.
+        verificationWarning = result.error
+      } else {
+        return NextResponse.json(
+          {
+            error: result.error ?? 'Could not verify this account with NEA. Please check the details.',
+            neaError: true,
+          },
+          { status: 422 }
+        )
+      }
+    } else {
+      customerName = result.customerName
+    }
   }
 
   const account = await prisma.utilityAccount.create({
@@ -115,5 +126,8 @@ export async function POST(req: NextRequest) {
     },
   })
 
-  return NextResponse.json({ success: true, account }, { status: 201 })
+  return NextResponse.json(
+    { success: true, account, warning: verificationWarning },
+    { status: 201 }
+  )
 }

@@ -1,4 +1,4 @@
-import * as cheerio from 'cheerio'
+﻿import * as cheerio from 'cheerio'
 
 export interface NEACheckParams {
   neaLocationCode: string
@@ -19,7 +19,19 @@ export interface NEABillResult {
   error?: string
 }
 
-const NEA_URL = 'https://www.neabilling.com/viewonline/viewonlineresult/'
+const NEA_BASE_URL = 'https://www.neabilling.com/viewonline/'
+const NEA_RESULT_URL = 'https://www.neabilling.com/viewonline/viewonlineresult/'
+const REQUEST_TIMEOUT_MS = 20000
+const MAX_ATTEMPTS = 2
+
+const BROWSER_HEADERS: Record<string, string> = {
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Cache-Control': 'no-cache',
+  'Pragma': 'no-cache',
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+}
 
 function getTodayFormatted(): string {
   // NEA expects MM/DD/YYYY. Use Nepal time so the date is right even when the
@@ -34,9 +46,57 @@ function getTodayFormatted(): string {
   return `${get('month')}/${get('day')}/${get('year')}`
 }
 
-export async function checkNEABill(params: NEACheckParams): Promise<NEABillResult> {
-  const today = getTodayFormatted()
+function extractCookies(response: Response): string {
+  // Node/undici exposes getSetCookie(); fall back to the single header.
+  const anyHeaders = response.headers as unknown as { getSetCookie?: () => string[] }
+  const setCookies =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : response.headers.get('set-cookie')
+        ? [response.headers.get('set-cookie') as string]
+        : []
 
+  return setCookies
+    .map((c) => c.split(';')[0]?.trim())
+    .filter(Boolean)
+    .join('; ')
+}
+
+async function fetchSessionCookie(): Promise<string> {
+  const response = await fetch(NEA_BASE_URL, {
+    method: 'GET',
+    headers: BROWSER_HEADERS,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+  // Consume the body so the connection can be reused.
+  await response.arrayBuffer().catch(() => undefined)
+  return extractCookies(response)
+}
+
+function isRetryableMessage(message: string): boolean {
+  const m = message.toLowerCase()
+  return (
+    m.includes('timeout') ||
+    m.includes('timed out') ||
+    m.includes('aborted') ||
+    m.includes('fetch failed') ||
+    m.includes('network') ||
+    m.includes('econnreset') ||
+    m.includes('econnrefused') ||
+    m.includes('enotfound') ||
+    m.includes('socket') ||
+    m.includes('502') ||
+    m.includes('503') ||
+    m.includes('504')
+  )
+}
+
+async function postBillRequest(
+  params: NEACheckParams,
+  cookie: string,
+): Promise<NEABillResult> {
+  const today = getTodayFormatted()
   const formData = new URLSearchParams({
     NEA_location: params.neaLocationCode,
     sc_no: params.scNo,
@@ -45,34 +105,84 @@ export async function checkNEABill(params: NEACheckParams): Promise<NEABillResul
     Todatepicker: today,
   })
 
-  try {
-    const response = await fetch(NEA_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Accept': 'text/html,application/xhtml+xml',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://www.neabilling.com/viewonline/',
-      },
-      body: formData.toString(),
-      signal: AbortSignal.timeout(15000),
-    })
+  const headers: Record<string, string> = {
+    ...BROWSER_HEADERS,
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Origin': 'https://www.neabilling.com',
+    'Referer': NEA_BASE_URL,
+  }
+  if (cookie) headers['Cookie'] = cookie
 
-    if (!response.ok) {
-      return {
-        success: false,
-        error: `NEA server returned ${response.status}`,
-      }
-    }
+  const response = await fetch(NEA_RESULT_URL, {
+    method: 'POST',
+    headers,
+    body: formData.toString(),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
 
-    const html = await response.text()
-    return parseNEAHtml(html)
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown error'
+  if (!response.ok) {
     return {
       success: false,
-      error: `Failed to reach NEA server: ${message}`,
+      error: `NEA server returned ${response.status}`,
     }
+  }
+
+  const html = await response.text()
+  return parseNEAHtml(html)
+}
+
+function describeError(err: unknown): string {
+  if (err instanceof Error) {
+    const cause = (err as Error & { cause?: unknown }).cause
+    if (cause instanceof Error && cause.message) {
+      return `${err.message} (${cause.message})`
+    }
+    return err.message
+  }
+  return 'Unknown error'
+}
+
+export async function checkNEABill(params: NEACheckParams): Promise<NEABillResult> {
+  let lastError = 'Unknown error'
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      // Establish a session cookie first (NEA's classic ASP backend expects it).
+      let cookie = ''
+      try {
+        cookie = await fetchSessionCookie()
+      } catch {
+        // If the session warm-up fails, still try the POST directly.
+        cookie = ''
+      }
+
+      const result = await postBillRequest(params, cookie)
+
+      // Retry on transient server-side failures.
+      if (!result.success && result.error && /NEA server returned 5\d\d/.test(result.error)) {
+        lastError = result.error
+        if (attempt < MAX_ATTEMPTS) continue
+      }
+
+      return result
+    } catch (err) {
+      lastError = describeError(err)
+      if (attempt < MAX_ATTEMPTS && isRetryableMessage(lastError)) {
+        // Small backoff before retrying.
+        await new Promise((r) => setTimeout(r, 750 * attempt))
+        continue
+      }
+      return {
+        success: false,
+        error: `Failed to reach NEA server: ${lastError}`,
+      }
+    }
+  }
+
+  return {
+    success: false,
+    error: `Failed to reach NEA server: ${lastError}`,
   }
 }
 
@@ -93,7 +203,7 @@ const toNumber = (value?: string) => {
 
 // "Customer Name :" -> "customer name"
 const normalizeLabel = (value?: string) =>
-  clean(value).replace(/[:：]\s*$/, '').trim().toLowerCase()
+  clean(value).replace(/[:：\s]\s*$/, '').trim().toLowerCase()
 
 /**
  * Expand a row's cells into a column-position array so that colspan'd cells
