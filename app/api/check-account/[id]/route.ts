@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/prisma";
-import { checkNEABill, parseNEAHtml } from "@/lib/providers/nea";
+import { parseNEAHtml } from "@/lib/providers/nea";
 import { sendBillReadyEmail } from "@/lib/email";
 import { shouldNotify } from "@/lib/utils";
 
@@ -85,29 +85,17 @@ export async function POST(
       }
       result = parseNEAHtml(clientHtml);
     } else {
-      result = await checkNEABill({
-        neaLocationCode: account.neaLocationCode,
-        scNo: account.scNo,
-        consumerId: account.consumerId,
+      // NEA is unreachable from Vercel's egress, so skip the doomed server
+      // fetch and let the browser get the page via the Cloudflare Worker.
+      return NextResponse.json({
+        success: false,
+        mode: "client-fetch",
+        params: {
+          neaLocationCode: account.neaLocationCode,
+          scNo: account.scNo,
+          consumerId: account.consumerId,
+        },
       });
-
-      // NEA is unreachable from Vercel's egress. Hand the fetch to the
-      // browser via the Cloudflare Worker before persisting an error status.
-      if (
-        !result.success &&
-        /fetch failed|ETIMEDOUT|timed? ?out|ECONNRESET/i.test(result.error ?? "")
-      ) {
-        return NextResponse.json({
-          success: false,
-          mode: "client-fetch",
-          error: result.error,
-          params: {
-            neaLocationCode: account.neaLocationCode,
-            scNo: account.scNo,
-            consumerId: account.consumerId,
-          },
-        });
-      }
     }
 
     const updateData: Record<string, unknown> = {
